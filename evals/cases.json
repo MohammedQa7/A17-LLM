@@ -1,0 +1,34 @@
+[
+  {
+    "text": "I was billed twice this month, please refund one",
+    "category": "billing"
+  },
+  {
+    "text": "I cancelled last week but you still charged my card",
+    "category": "billing"
+  },
+  {
+    "text": "The app crashes every time I upload a photo",
+    "category": "bug"
+  },
+  {
+    "text": "Nothing happens when I click the login button",
+    "category": "bug"
+  },
+  {
+    "text": "It would be great if you added a dark mode",
+    "category": "feature"
+  },
+  {
+    "text": "Can you add an option to export my data as CSV?",
+    "category": "feature"
+  },
+  {
+    "text": "The invoice page shows a blank screen",
+    "category": "bug"
+  },
+  {
+    "text": "hmm it feels weird lately",
+    "category": "other"
+  }
+]
