@@ -39,6 +39,7 @@ return [
         'url' => env('LLM_BASE_URL'),
         'key' => env('LLM_API_KEY'),
         'model' => env('LLM_MODEL'),
+        'stub' => env('LLM_STUB', false),
     ],
 
 ];
