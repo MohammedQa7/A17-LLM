@@ -3,80 +3,91 @@
 namespace App\Http\Controllers;
 
 use App\Llm\TriageSchema;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 
 class TriageController extends Controller
 {
     public function __invoke(Request $request)
     {
-        $input = Validator::make($request->all(), [
-            'text' => ['required', 'string', 'max:2000'],
-        ]);
+        $input = Validator::make($request->all(), ['text' => ['required', 'string', 'max:2000']]);
 
         if ($input->fails()) {
             return response()->json(['error' => $input->errors()->first(), 'field' => 'text'], 400);
+        }
+
+        if (!config('services.llm.enabled')) {
+            return response()->json(['error' => 'Classification is turned off'], 503);
         }
 
         if (config('services.llm.stub')) {
             return response()->json(TriageSchema::stub());
         }
 
-        $messages = [
-            ['role' => 'system', 'content' => file_get_contents(base_path('prompts/triage-v1.md'))],
-            ['role' => 'user', 'content' => json_encode(['text' => $request->input('text')])],
-        ];
+        set_time_limit(300);
+        $text = json_encode(['text' => $request->input('text')]);
 
-        // 1. Ask, then check the answer
-        $raw = $this->ask($messages);
-        [$data, $error] = $this->check($raw);
+        try {
+            // Ask, and ask one more time if the answer is bad
+            $data = $this->ask($text) ?? $this->ask($text, true);
+        } catch (ConnectionException) {
+            Log::error('llm_failed', ['status' => 'timeout']);
 
-        // 2. If it is bad, ask once more and say why
-        if ($error) {
-            $messages[] = ['role' => 'assistant', 'content' => $raw];
-            $messages[] = ['role' => 'user', 'content' => "Your previous answer was rejected for this reason: {$error} Return only corrected JSON matching the schema."];
+            return response()->json(['error' => 'The model did not answer in time'], 504);
+        } catch (RequestException $e) {
+            Log::error('llm_failed', ['status' => $e->response->status()]);
 
-            $raw = $this->ask($messages);
-            [$data, $error] = $this->check($raw);
+            return response()->json(['error' => 'The model request failed'], 502);
         }
 
-        // 3. Still bad: never send the raw answer
-        if ($error) {
-            return response()->json(['error' => 'Could not classify this message'], 422);
-        }
-
-        return response()->json($data);
+        return $data
+            ? response()->json($data)
+            : response()->json(['error' => 'Could not classify this message'], 422);
     }
 
-    private function ask(array $messages): string
+    // Returns the answer if it matches the schema, otherwise null
+    private function ask(string $text, bool $repair = false): ?array
     {
-        return (string) Http::withToken(config('services.llm.key'))
-            ->timeout(120)
+        $prompt = file_get_contents(base_path('Prompts/Triage-prompt-v1.md'));
+
+        if ($repair) {
+            $prompt .= "\nYour last answer was invalid. Return only JSON matching the schema.";
+        }
+
+        $start = microtime(true);
+
+        $response = Http::withToken(config('services.llm.key'))
+            ->timeout(30)
+            ->retry([1000, 2000, 4000], when: fn($e) => $e instanceof ConnectionException
+                || $e->response->status() === 429
+                || $e->response->serverError())
             ->post(rtrim(config('services.llm.url'), '/') . '/chat/completions', [
                 'model' => config('services.llm.model'),
                 'temperature' => 0.2,
-                'messages' => $messages,
+                'messages' => [
+                    ['role' => 'system', 'content' => $prompt],
+                    ['role' => 'user', 'content' => $text],
+                ],
             ])
-            ->throw()
-            ->json('choices.0.message.content');
-    }
+            ->throw();
 
-    // Returns [data, null] if good, or [null, error] if bad
-    private function check(string $raw): array
-    {
-        // Keep only the {...} part, dropping code fences and extra words
-        preg_match('/\{.*\}/s', $raw, $match);
-        $data = json_decode($match[0] ?? '', true);
+        Log::info('llm_call', [
+            'prompt_version' => 'triage-v1',
+            'model' => config('services.llm.model'),
+            'input_tokens' => $response->json('usage.prompt_tokens'),
+            'output_tokens' => $response->json('usage.completion_tokens'),
+            'duration_ms' => round((microtime(true) - $start) * 1000),
+            'repair' => $repair,
+        ]);
 
-        if (!is_array($data)) {
-            return [null, 'The answer was not valid JSON.'];
-        }
+        // Keep only the {...} part of the answer
+        preg_match('/\{.*\}/s', (string) $response->json('choices.0.message.content'), $match);
+        $answer = Validator::make(json_decode($match[0] ?? '', true) ?? [], TriageSchema::rules());
 
-        $result = Validator::make($data, TriageSchema::rules());
-
-        return $result->fails()
-            ? [null, $result->errors()->first()]
-            : [$result->validated(), null];
+        return $answer->fails() ? null : $answer->validated();
     }
 }
